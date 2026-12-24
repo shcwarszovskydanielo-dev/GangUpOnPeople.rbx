@@ -1,0 +1,750 @@
+--!nocheck
+-- Gang Up Menu for "gang up on people simulator" (Roblox, place ID taken from tracker URLs: 1963768903, not verified on roblox.com)
+-- Client-side Luau for a script executor. NOT run in-game by the author.
+-- Executor functions used (all feature-checked, nothing crashes if missing):
+--   gethui, hookmetamethod, newcclosure, checkcaller, getnamecallmethod, getgenv
+
+------------------------------------------------------------------------
+-- CONFIG (everything tunable or game-specific lives here)
+------------------------------------------------------------------------
+local Config = {
+	HitboxFixedMultiplier = 2.5,
+	CustomHitboxMax = 100,          -- clamp for the custom textbox
+	SpeedMultiplier = 2.5,
+	JumpMultiplier = 2.5,
+	SpinDegreesPerSecond = 1080,    -- uncalibrated, change to taste
+	AimSmoothing = 1.0,             -- 1.0 = instant snap, lower = smoother (uncalibrated)
+	ShootWindowSeconds = 0.35,      -- silent aim stays active this long after Tool.Activated/Deactivated
+
+	-- UNSET (game specific): if this game's gun sends the aim position through a RemoteEvent,
+	-- list it as ["RemoteName"] = indexOfTheVector3Argument. Find it with a remote spy while shooting.
+	-- Empty = only Mouse.Hit/Mouse.Target and Raycast/FindPartOnRay redirection is used.
+	GunRemotes = {},
+}
+
+------------------------------------------------------------------------
+-- Services / single instance guard
+------------------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local lp = Players.LocalPlayer
+local mouse = lp:GetMouse()
+
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if env.__GangUpMenu and env.__GangUpMenu.Unload then
+	pcall(env.__GangUpMenu.Unload)
+end
+
+local alive = true
+local conns = {}
+local function bind(signal, fn)
+	local c = signal:Connect(fn)
+	conns[#conns + 1] = c
+	return c
+end
+
+------------------------------------------------------------------------
+-- State
+------------------------------------------------------------------------
+local S = {
+	Hitbox25 = false, HitboxViz = false, CustomHitbox = nil,
+	Aimbot = false, SilentAim = false,
+	EspLine = false, EspHighlight = false, EspOutline = false, EspBox = false,
+	Noclip = false, Speed = false, Jump = false, InfJump = false, Spin = false,
+	CamNoclip = false,
+}
+
+local COLOR_RED = Color3.fromRGB(255, 0, 0)
+local COLOR_ORANGE = Color3.fromRGB(255, 140, 0)
+local COLOR_YELLOW = Color3.fromRGB(255, 220, 0)
+
+------------------------------------------------------------------------
+-- Helpers
+------------------------------------------------------------------------
+local function new(class, props, parent)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do inst[k] = v end
+	inst.Parent = parent
+	return inst
+end
+
+local function charParts(plr)
+	local ch = plr.Character
+	if not ch then return end
+	local hum = ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp or not hrp:IsA("BasePart") or hum.Health <= 0 then return end
+	return ch, hum, hrp
+end
+
+local function guiParent()
+	if typeof(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and typeof(h) == "Instance" then return h end
+	end
+	local ok, core = pcall(function()
+		local c = game:GetService("CoreGui")
+		local t = Instance.new("Folder")
+		t.Parent = c
+		t:Destroy()
+		return c
+	end)
+	if ok and core then return core end
+	return lp:WaitForChild("PlayerGui")
+end
+
+------------------------------------------------------------------------
+-- Nearest target (cached once per Heartbeat)
+------------------------------------------------------------------------
+local nearest = nil          -- { player, aimPart }
+local silentPos = nil        -- plain Vector3, safe to read inside metamethod hooks (no Instance indexing there)
+
+local function updateNearest()
+	nearest, silentPos = nil, nil
+	local _, _, myHrp = charParts(lp)
+	if not myHrp then return end
+	local best = math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= lp then
+			local ch, _, hrp = charParts(plr)
+			if hrp then
+				local d = (hrp.Position - myHrp.Position).Magnitude
+				if d < best then
+					best = d
+					nearest = { player = plr, aimPart = ch:FindFirstChild("Head") or hrp }
+				end
+			end
+		end
+	end
+	if nearest then silentPos = nearest.aimPart.Position end
+end
+
+------------------------------------------------------------------------
+-- Hitbox (other players' HumanoidRootPart) + visualizer
+------------------------------------------------------------------------
+local hitboxOriginals = setmetatable({}, { __mode = "k" })
+
+local function restoreHitbox(part)
+	local o = hitboxOriginals[part]
+	if not o then return end
+	hitboxOriginals[part] = nil
+	pcall(function()
+		part.Size = o.Size
+		part.Transparency = o.Transparency
+		part.CanCollide = o.CanCollide
+		part.Massless = o.Massless
+		part.Color = o.Color
+		part.Material = o.Material
+	end)
+end
+
+local function currentMultiplier()
+	if S.CustomHitbox then return S.CustomHitbox end
+	if S.Hitbox25 then return Config.HitboxFixedMultiplier end
+	return nil
+end
+
+local function updateHitboxes()
+	local mult = currentMultiplier()
+	local manage = (mult ~= nil) or S.HitboxViz
+	if not manage then
+		if next(hitboxOriginals) ~= nil then
+			for part in pairs(hitboxOriginals) do restoreHitbox(part) end
+		end
+		return
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= lp then
+			local _, _, hrp = charParts(plr)
+			if hrp then
+				local o = hitboxOriginals[hrp]
+				if not o then
+					o = { Size = hrp.Size, Transparency = hrp.Transparency, CanCollide = hrp.CanCollide,
+						Massless = hrp.Massless, Color = hrp.Color, Material = hrp.Material }
+					hitboxOriginals[hrp] = o
+				end
+				local size = o.Size * (mult or 1)
+				if hrp.Size ~= size then hrp.Size = size end
+				if hrp.CanCollide then hrp.CanCollide = false end
+				if not hrp.Massless then hrp.Massless = true end
+				if S.HitboxViz then
+					if hrp.Transparency ~= 0.65 then hrp.Transparency = 0.65 end
+					hrp.Color = COLOR_ORANGE
+					hrp.Material = Enum.Material.Neon
+				else
+					hrp.Transparency = o.Transparency
+					hrp.Color = o.Color
+					hrp.Material = o.Material
+				end
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------
+-- Silent aim (hooks are permanent once installed, gated by flags)
+------------------------------------------------------------------------
+local activeTools = {}
+local watched = setmetatable({}, { __mode = "k" })
+local shootUntil = 0
+
+local function watchTool(tool)
+	if watched[tool] then return end
+	watched[tool] = true
+	bind(tool.Activated, function()
+		activeTools[tool] = true
+		shootUntil = os.clock() + Config.ShootWindowSeconds
+	end)
+	bind(tool.Deactivated, function()
+		activeTools[tool] = nil
+		shootUntil = os.clock() + Config.ShootWindowSeconds
+	end)
+	bind(tool.Unequipped, function() activeTools[tool] = nil end)
+end
+
+local function watchCharacter(ch)
+	for _, c in ipairs(ch:GetChildren()) do
+		if c:IsA("Tool") then watchTool(c) end
+	end
+	bind(ch.ChildAdded, function(c)
+		if c:IsA("Tool") then watchTool(c) end
+	end)
+end
+if lp.Character then watchCharacter(lp.Character) end
+bind(lp.CharacterAdded, watchCharacter)
+
+local function silentActive()
+	return alive and S.SilentAim and silentPos ~= nil
+		and (next(activeTools) ~= nil or os.clock() < shootUntil)
+end
+
+local hooksInstalled = false
+local function installSilentHooks()
+	if hooksInstalled then return true end
+	if not (typeof(hookmetamethod) == "function" and typeof(newcclosure) == "function"
+		and typeof(checkcaller) == "function" and typeof(getnamecallmethod) == "function") then
+		return false, "Executor lacks hookmetamethod/newcclosure/checkcaller/getnamecallmethod"
+	end
+	local oldIndex, oldNamecall
+	local ok, err = pcall(function()
+		-- NOTE: inside these hooks never index Instances in our own logic except via cached plain values.
+		oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+			if self == mouse and silentActive() and not checkcaller() then
+				if key == "Hit" then return CFrame.new(silentPos) end
+				if key == "Target" then return nearest and nearest.aimPart or oldIndex(self, key) end
+			end
+			return oldIndex(self, key)
+		end))
+
+		oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if silentActive() and not checkcaller() then
+				local aim = silentPos
+				if self == Workspace and method == "Raycast" then
+					local origin, direction, params = ...
+					if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+						local dir = aim - origin
+						if dir.Magnitude > 0 then
+							return oldNamecall(self, origin, dir.Unit * direction.Magnitude, params)
+						end
+					end
+				elseif self == Workspace and (method == "FindPartOnRay"
+					or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist") then
+					local args = table.pack(...)
+					local ray = args[1]
+					if typeof(ray) == "Ray" then
+						local dir = aim - ray.Origin
+						if dir.Magnitude > 0 then
+							args[1] = Ray.new(ray.Origin, dir.Unit * ray.Direction.Magnitude)
+							return oldNamecall(self, table.unpack(args, 1, args.n))
+						end
+					end
+				elseif (method == "FireServer" or method == "InvokeServer") and next(Config.GunRemotes) ~= nil
+					and typeof(self) == "Instance" then
+					local idx = Config.GunRemotes[self.Name]
+					if idx then
+						local args = table.pack(...)
+						if typeof(args[idx]) == "Vector3" then
+							args[idx] = aim
+							return oldNamecall(self, table.unpack(args, 1, args.n))
+						end
+					end
+				end
+			end
+			return oldNamecall(self, ...)
+		end))
+	end)
+	if not ok then return false, "Hook install failed: " .. tostring(err) end
+	hooksInstalled = true
+	return true
+end
+
+------------------------------------------------------------------------
+-- Aimbot (camera snaps to nearest player's head)
+------------------------------------------------------------------------
+RunService:BindToRenderStep("GangUpAimbot", Enum.RenderPriority.Camera.Value + 1, function()
+	if not (alive and S.Aimbot and nearest) then return end
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local target = CFrame.lookAt(cam.CFrame.Position, nearest.aimPart.Position)
+	cam.CFrame = (Config.AimSmoothing >= 1) and target or cam.CFrame:Lerp(target, Config.AimSmoothing)
+end)
+
+------------------------------------------------------------------------
+-- Player mods
+------------------------------------------------------------------------
+local function makeScaler(read, write)
+	local base, last, owner
+	return function(hum, enabled, factor)
+		if owner ~= hum then base, last, owner = nil, nil, hum end
+		if not hum then return end
+		if enabled then
+			local cur = read(hum)
+			if last == nil or math.abs(cur - last) > 1e-3 * math.max(1, math.abs(last)) then
+				base = cur
+				last = base * factor
+				write(hum, last)
+			end
+		elseif last ~= nil then
+			write(hum, base)
+			base, last = nil, nil
+		end
+	end
+end
+
+local speedScaler = makeScaler(
+	function(h) return h.WalkSpeed end,
+	function(h, v) h.WalkSpeed = v end)
+local jumpScaler = makeScaler(
+	function(h) return h.UseJumpPower and h.JumpPower or h.JumpHeight end,
+	function(h, v) if h.UseJumpPower then h.JumpPower = v else h.JumpHeight = v end end)
+
+local noclipOriginals = setmetatable({}, { __mode = "k" })
+local function restoreNoclip()
+	for part in pairs(noclipOriginals) do
+		pcall(function() part.CanCollide = true end)
+		noclipOriginals[part] = nil
+	end
+end
+
+bind(RunService.Stepped, function()
+	if not S.Noclip then return end
+	local ch = lp.Character
+	if not ch then return end
+	for _, p in ipairs(ch:GetDescendants()) do
+		if p:IsA("BasePart") and p.CanCollide then
+			noclipOriginals[p] = true
+			p.CanCollide = false
+		end
+	end
+end)
+
+bind(UserInputService.JumpRequest, function()
+	if not S.InfJump then return end
+	local _, hum = charParts(lp)
+	if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+end)
+
+bind(RunService.Heartbeat, function(dt)
+	updateNearest()
+	updateHitboxes()
+	local _, hum, hrp = charParts(lp)
+	speedScaler(hum, S.Speed, Config.SpeedMultiplier)
+	jumpScaler(hum, S.Jump, hum and (hum.UseJumpPower and Config.JumpMultiplier or Config.JumpMultiplier ^ 2) or 1)
+	if S.Spin and hum and hrp then
+		hum.AutoRotate = false
+		hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(Config.SpinDegreesPerSecond) * dt, 0)
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+end)
+
+------------------------------------------------------------------------
+-- ESP (UI-based, no Drawing library needed)
+------------------------------------------------------------------------
+local parentForGui = guiParent()
+local espGui = new("ScreenGui", { Name = "GangUpEsp", ResetOnSpawn = false, IgnoreGuiInset = true,
+	DisplayOrder = 900, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parentForGui)
+
+local esp = {}
+local function getEsp(plr)
+	local o = esp[plr]
+	if o then return o end
+	o = {}
+	o.line = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0,
+		BackgroundColor3 = COLOR_ORANGE, Visible = false }, espGui)
+	o.box = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
+		BorderSizePixel = 0, Visible = false }, espGui)
+	new("UIStroke", { Thickness = 1.5, Color = COLOR_YELLOW }, o.box)
+	o.hl = new("Highlight", { DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = COLOR_ORANGE,
+		OutlineColor = COLOR_YELLOW, Enabled = false }, espGui)
+	esp[plr] = o
+	return o
+end
+
+local function hideEsp(o)
+	o.line.Visible = false
+	o.box.Visible = false
+	o.hl.Enabled = false
+end
+
+local function updateEsp()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local vp = cam.ViewportSize
+	local anyOn = S.EspLine or S.EspHighlight or S.EspOutline or S.EspBox
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= lp then
+			local o = esp[plr]
+			local ch, _, hrp = charParts(plr)
+			if not (anyOn and hrp) then
+				if o then hideEsp(o) end
+			else
+				o = getEsp(plr)
+				o.hl.Adornee = ch
+				o.hl.FillTransparency = S.EspHighlight and 0.5 or 1
+				o.hl.OutlineTransparency = S.EspOutline and 0 or 1
+				o.hl.Enabled = S.EspHighlight or S.EspOutline
+
+				local pos = hrp.Position
+				local c = cam:WorldToViewportPoint(pos)
+				if S.EspLine and c.Z > 0 then
+					local p1 = Vector2.new(vp.X / 2, 0)
+					local p2 = Vector2.new(c.X, c.Y)
+					local mid = (p1 + p2) / 2
+					local delta = p2 - p1
+					o.line.Size = UDim2.fromOffset(delta.Magnitude, 1.5)
+					o.line.Position = UDim2.fromOffset(mid.X, mid.Y)
+					o.line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+					o.line.Visible = true
+				else
+					o.line.Visible = false
+				end
+
+				if S.EspBox then
+					local top = cam:WorldToViewportPoint(pos + Vector3.new(0, 2.8, 0))
+					local bot = cam:WorldToViewportPoint(pos - Vector3.new(0, 3, 0))
+					if top.Z > 0 and bot.Z > 0 then
+						local h = math.abs(bot.Y - top.Y)
+						o.box.Size = UDim2.fromOffset(h * 0.55, h)
+						o.box.Position = UDim2.fromOffset((top.X + bot.X) / 2, (top.Y + bot.Y) / 2)
+						o.box.Visible = true
+					else
+						o.box.Visible = false
+					end
+				else
+					o.box.Visible = false
+				end
+			end
+		end
+	end
+end
+
+bind(Players.PlayerRemoving, function(plr)
+	local o = esp[plr]
+	if o then
+		esp[plr] = nil
+		o.line:Destroy(); o.box:Destroy(); o.hl:Destroy()
+	end
+end)
+
+------------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------------
+local gui = new("ScreenGui", { Name = "GangUpMenu", ResetOnSpawn = false, IgnoreGuiInset = true,
+	DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parentForGui)
+
+local RIM = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, COLOR_RED),
+	ColorSequenceKeypoint.new(0.25, COLOR_ORANGE),
+	ColorSequenceKeypoint.new(0.5, COLOR_YELLOW),
+	ColorSequenceKeypoint.new(0.75, COLOR_ORANGE),
+	ColorSequenceKeypoint.new(1, COLOR_RED),
+})
+local gradients = {}
+
+local function rimStroke(inst, thickness)
+	local stroke = new("UIStroke", { Thickness = thickness, Color = Color3.new(1, 1, 1),
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, inst)
+	gradients[#gradients + 1] = new("UIGradient", { Color = RIM }, stroke)
+end
+
+local function corner(inst, r)
+	new("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
+end
+
+bind(RunService.RenderStepped, function()
+	local rot = (os.clock() * 120) % 360
+	for _, g in ipairs(gradients) do g.Rotation = rot end
+	updateEsp()
+end)
+
+local function makeDraggable(frame, handle, onClick)
+	local dragging, moved, dragStart, startPos, dragInput = false, false, nil, nil, nil
+	bind(handle.InputBegan, function(input)
+		local t = input.UserInputType
+		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+			dragging, moved = true, false
+			dragStart, startPos, dragInput = input.Position, frame.Position, input
+			local c
+			c = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					c:Disconnect()
+					dragging = false
+					if not moved and onClick then onClick() end
+				end
+			end)
+		end
+	end)
+	bind(UserInputService.InputChanged, function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput then
+			local d = input.Position - dragStart
+			if d.Magnitude > 6 then moved = true end
+			if moved then
+				frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+					startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end
+	end)
+end
+
+local cam0 = Workspace.CurrentCamera
+local vp0 = cam0 and cam0.ViewportSize or Vector2.new(800, 400)
+local MW, MH = math.min(440, vp0.X - 24), math.min(300, vp0.Y - 24)
+
+local menu = new("Frame", { Name = "Menu", BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0,
+	Size = UDim2.fromOffset(MW, MH),
+	Position = UDim2.fromOffset((vp0.X - MW) / 2, (vp0.Y - MH) / 2) }, gui)
+corner(menu, 10)
+rimStroke(menu, 2.5)
+
+local titleBar = new("TextButton", { Text = "  Gang Up Menu", Font = Enum.Font.GothamBold, TextSize = 14,
+	TextColor3 = COLOR_ORANGE, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false,
+	BackgroundTransparency = 1, Size = UDim2.new(1, -40, 0, 30) }, menu)
+local TITLE = "  Gang Up Menu"
+local notifyToken = 0
+local function notify(text)
+	notifyToken += 1
+	local my = notifyToken
+	titleBar.Text = "  " .. text
+	titleBar.TextColor3 = COLOR_RED
+	task.delay(3.5, function()
+		if my == notifyToken and titleBar.Parent then
+			titleBar.Text = TITLE
+			titleBar.TextColor3 = COLOR_ORANGE
+		end
+	end)
+end
+makeDraggable(menu, titleBar, nil)
+
+local minBtn = new("TextButton", { Text = "—", Font = Enum.Font.GothamBold, TextSize = 16,
+	TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(30, 30, 30), AutoButtonColor = true,
+	Position = UDim2.new(1, -34, 0, 2), Size = UDim2.fromOffset(28, 26) }, menu)
+corner(minBtn, 6)
+
+local bubble = new("TextButton", { Name = "Bubble", Text = "≡", Font = Enum.Font.GothamBold, TextSize = 24,
+	TextColor3 = COLOR_ORANGE, BackgroundColor3 = Color3.new(0, 0, 0), AutoButtonColor = false,
+	Size = UDim2.fromOffset(48, 48), Position = menu.Position, Visible = false }, gui)
+new("UICorner", { CornerRadius = UDim.new(1, 0) }, bubble)
+rimStroke(bubble, 2.5)
+
+local function openMenu()
+	menu.Visible = true
+	bubble.Visible = false
+end
+local function minimizeMenu()
+	bubble.Position = UDim2.fromOffset(menu.AbsolutePosition.X, menu.AbsolutePosition.Y)
+	menu.Visible = false
+	bubble.Visible = true
+end
+makeDraggable(bubble, bubble, openMenu)
+bind(minBtn.Activated, minimizeMenu)
+
+local tabsFrame = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(6, 34),
+	Size = UDim2.new(0, 100, 1, -40) }, menu)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabsFrame)
+
+local content = new("Frame", { BackgroundColor3 = Color3.fromRGB(10, 10, 10), BorderSizePixel = 0,
+	Position = UDim2.fromOffset(112, 34), Size = UDim2.new(1, -118, 1, -40) }, menu)
+corner(content, 8)
+
+local tabs = {}
+local function selectTab(name)
+	for n, t in pairs(tabs) do
+		local sel = (n == name)
+		t.page.Visible = sel
+		t.btn.TextColor3 = sel and COLOR_ORANGE or Color3.new(1, 1, 1)
+		t.btn.BackgroundColor3 = sel and Color3.fromRGB(35, 25, 10) or Color3.fromRGB(20, 20, 20)
+	end
+end
+
+local function addTab(name)
+	local btn = new("TextButton", { Text = name, Font = Enum.Font.GothamBold, TextSize = 13,
+		BackgroundColor3 = Color3.fromRGB(20, 20, 20), TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.new(1, 0, 0, 34), LayoutOrder = #tabsFrame:GetChildren() }, tabsFrame)
+	corner(btn, 6)
+	local page = new("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0,
+		Size = UDim2.fromScale(1, 1), ScrollBarThickness = 3, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false }, content)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+	new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6),
+		PaddingBottom = UDim.new(0, 6) }, page)
+	tabs[name] = { btn = btn, page = page }
+	bind(btn.Activated, function() selectTab(name) end)
+	return page
+end
+
+local function addRow(page, height)
+	return new("Frame", { BackgroundColor3 = Color3.fromRGB(18, 18, 18), BorderSizePixel = 0,
+		Size = UDim2.new(1, -6, 0, height), LayoutOrder = #page:GetChildren() }, page)
+end
+
+local function addLabel(row, text, size)
+	return new("TextLabel", { Text = text, Font = Enum.Font.Gotham, TextSize = size or 13, TextWrapped = true,
+		TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -72, 1, 0) }, row)
+end
+
+local function addToggle(page, text, key, onChange)
+	local row = addRow(page, 34)
+	corner(row, 6)
+	addLabel(row, text)
+	local btn = new("TextButton", { Font = Enum.Font.GothamBold, TextSize = 12, AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(54, 24) }, row)
+	corner(btn, 6)
+	local function render()
+		btn.Text = S[key] and "ON" or "OFF"
+		btn.BackgroundColor3 = S[key] and COLOR_ORANGE or Color3.fromRGB(45, 45, 45)
+		btn.TextColor3 = S[key] and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+	end
+	render()
+	bind(btn.Activated, function()
+		local v = not S[key]
+		S[key] = v
+		if onChange then
+			local ok, res, why = pcall(onChange, v)
+			if not ok then
+				S[key] = not v
+				notify("Error: " .. tostring(res))
+			elseif res == false then
+				S[key] = not v
+				if why then notify(why) end
+			end
+		end
+		render()
+	end)
+end
+
+local function addTextbox(page, text, placeholder, onSubmit)
+	local row = addRow(page, 58)
+	corner(row, 6)
+	new("TextLabel", { Text = text, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = Color3.new(1, 1, 1),
+		TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextWrapped = true,
+		Position = UDim2.fromOffset(8, 2), Size = UDim2.new(1, -16, 0, 26) }, row)
+	local box = new("TextBox", { Text = "", PlaceholderText = placeholder, Font = Enum.Font.Gotham, TextSize = 13,
+		TextColor3 = Color3.new(1, 1, 1), PlaceholderColor3 = Color3.fromRGB(120, 120, 120),
+		BackgroundColor3 = Color3.fromRGB(35, 35, 35), ClearTextOnFocus = false,
+		Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 0, 24) }, row)
+	corner(box, 6)
+	bind(box.FocusLost, function() onSubmit(box) end)
+end
+
+local function addButton(page, text, fn)
+	local btn = new("TextButton", { Text = text, Font = Enum.Font.GothamBold, TextSize = 13,
+		BackgroundColor3 = Color3.fromRGB(35, 25, 10), TextColor3 = COLOR_ORANGE,
+		Size = UDim2.new(1, -6, 0, 34), LayoutOrder = #page:GetChildren() }, page)
+	corner(btn, 6)
+	bind(btn.Activated, function()
+		local ok, err = pcall(fn)
+		if not ok then notify("Error: " .. tostring(err)) end
+	end)
+end
+
+-- Combat tab
+local combat = addTab("Combat")
+addToggle(combat, "2.5x Hitbox", "Hitbox25")
+addToggle(combat, "Hitbox Visualizer", "HitboxViz")
+addTextbox(combat, "Custom hitbox increaser (multiplier, overrides 2.5x; empty = off)", "e.g. 4", function(box)
+	local n = tonumber(box.Text)
+	if box.Text == "" or not n or n ~= n then
+		S.CustomHitbox = nil
+		box.Text = ""
+	else
+		n = math.clamp(n, 1, Config.CustomHitboxMax)
+		S.CustomHitbox = n
+		box.Text = tostring(n)
+	end
+end)
+addToggle(combat, "Aimbot (nearest player)", "Aimbot")
+addToggle(combat, "Silent Gun Aim", "SilentAim", function(v)
+	if v then
+		local ok, why = installSilentHooks()
+		if not ok then return false, why end
+	end
+	return true
+end)
+
+-- Visuals tab
+local visuals = addTab("Visuals")
+addToggle(visuals, "ESP Line", "EspLine")
+addToggle(visuals, "ESP Highlight", "EspHighlight")
+addToggle(visuals, "ESP Outline", "EspOutline")
+addToggle(visuals, "ESP Box", "EspBox")
+
+-- Player mods tab
+local mods = addTab("Player mods")
+addToggle(mods, "Noclip", "Noclip", function(v)
+	if not v then restoreNoclip() end
+	return true
+end)
+addToggle(mods, "2.5x Speed", "Speed")
+addToggle(mods, "2.5x Jump Power", "Jump")
+addToggle(mods, "Infinite Jump", "InfJump")
+addToggle(mods, "Spin", "Spin", function(v)
+	if not v then
+		local _, hum = charParts(lp)
+		if hum then hum.AutoRotate = true end
+	end
+	return true
+end)
+
+-- Camera tab
+local camTab = addTab("Camera")
+local origOcclusion = lp.DevCameraOcclusionMode
+addToggle(camTab, "Camera Noclip", "CamNoclip", function(v)
+	lp.DevCameraOcclusionMode = v and Enum.DevCameraOcclusionMode.Invisicam or origOcclusion
+	return true
+end)
+addButton(camTab, "Infinite Zoom (max zoom = math.huge)", function()
+	local ok = pcall(function() lp.CameraMaxZoomDistance = math.huge end)
+	if not ok then
+		lp.CameraMaxZoomDistance = 1e6
+		notify("math.huge rejected, set 1e6 instead")
+	end
+end)
+
+selectTab("Combat")
+
+------------------------------------------------------------------------
+-- Unload (single cleanup path)
+------------------------------------------------------------------------
+local function unload()
+	alive = false
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() RunService:UnbindFromRenderStep("GangUpAimbot") end)
+	for part in pairs(hitboxOriginals) do restoreHitbox(part) end
+	restoreNoclip()
+	local _, hum = charParts(lp)
+	if hum then hum.AutoRotate = true end
+	speedScaler(hum, false, 1)
+	jumpScaler(hum, false, 1)
+	pcall(function() lp.DevCameraOcclusionMode = origOcclusion end)
+	for _, o in pairs(esp) do pcall(function() o.line:Destroy(); o.box:Destroy(); o.hl:Destroy() end) end
+	pcall(function() gui:Destroy() end)
+	pcall(function() espGui:Destroy() end)
+	env.__GangUpMenu = nil
+end
+env.__GangUpMenu = { Unload = unload }
