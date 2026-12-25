@@ -1,20 +1,20 @@
---!nocheck
--- Gang Up Menu for "gang up on people simulator" (Roblox, place ID taken from tracker URLs: 1963768903, not verified on roblox.com)
--- Client-side Luau for a script executor. NOT run in-game by the author.
--- Executor functions used (all feature-checked, nothing crashes if missing):
+-- Gang Up Menu for "gang up on people simulator"
+-- Executor functions used (all feature-checked, nothing crashes if missing, Arceus X)
 --   gethui, hookmetamethod, newcclosure, checkcaller, getnamecallmethod, getgenv
 
 ------------------------------------------------------------------------
 -- CONFIG (everything tunable or game-specific lives here)
 ------------------------------------------------------------------------
 local Config = {
+	UpdateInterval = 0.25,          -- seconds between logic updates (targets, hitboxes, ESP, aimbot, mods, full bright)
 	HitboxFixedMultiplier = 2.5,
 	CustomHitboxMax = 100,          -- clamp for the custom textbox
 	SpeedMultiplier = 2.5,
-	JumpMultiplier = 2.5,
+	JumpMultiplier = 2,
 	SpinDegreesPerSecond = 1080,    -- uncalibrated, change to taste
-	AimSmoothing = 1.0,             -- 1.0 = instant snap, lower = smoother (uncalibrated)
+	AimSmoothing = 1.0,             -- applied once per update: 1.0 = instant snap, lower = smoother (uncalibrated)
 	ShootWindowSeconds = 0.35,      -- silent aim stays active this long after Tool.Activated/Deactivated
+	SnowCount = 28,                 -- snowflakes inside the menu frame only
 
 	-- UNSET (game specific): if this game's gun sends the aim position through a RemoteEvent,
 	-- list it as ["RemoteName"] = indexOfTheVector3Argument. Find it with a remote spy while shooting.
@@ -29,6 +29,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
 
 local lp = Players.LocalPlayer
 local mouse = lp:GetMouse()
@@ -50,16 +51,16 @@ end
 -- State
 ------------------------------------------------------------------------
 local S = {
-	Hitbox25 = false, HitboxViz = false, CustomHitbox = nil,
+	Hitbox25 = false, HitboxViz = false, CustomHitboxOn = false, CustomHitbox = nil,
 	Aimbot = false, SilentAim = false,
 	EspLine = false, EspHighlight = false, EspOutline = false, EspBox = false,
 	Noclip = false, Speed = false, Jump = false, InfJump = false, Spin = false,
-	CamNoclip = false,
+	CamNoclip = false, FullBright = false,
 }
 
 local COLOR_RED = Color3.fromRGB(255, 0, 0)
-local COLOR_ORANGE = Color3.fromRGB(255, 140, 0)
-local COLOR_YELLOW = Color3.fromRGB(255, 220, 0)
+local COLOR_GREEN = Color3.fromRGB(0, 255, 70)
+local COLOR_WHITE = Color3.fromRGB(255, 255, 255)
 
 ------------------------------------------------------------------------
 -- Helpers
@@ -97,7 +98,8 @@ local function guiParent()
 end
 
 ------------------------------------------------------------------------
--- Nearest target (cached once per Heartbeat)
+-- Nearest target (refreshed on every logic update)
+-- Distance is measured to the edge of the target's hitbox, so a bigger hitbox makes the player "closer".
 ------------------------------------------------------------------------
 local nearest = nil          -- { player, aimPart }
 local silentPos = nil        -- plain Vector3, safe to read inside metamethod hooks (no Instance indexing there)
@@ -111,7 +113,8 @@ local function updateNearest()
 		if plr ~= lp then
 			local ch, _, hrp = charParts(plr)
 			if hrp then
-				local d = (hrp.Position - myHrp.Position).Magnitude
+				local reach = math.max(hrp.Size.X, hrp.Size.Y, hrp.Size.Z) / 2
+				local d = (hrp.Position - myHrp.Position).Magnitude - reach
 				if d < best then
 					best = d
 					nearest = { player = plr, aimPart = ch:FindFirstChild("Head") or hrp }
@@ -123,7 +126,7 @@ local function updateNearest()
 end
 
 ------------------------------------------------------------------------
--- Hitbox (other players' HumanoidRootPart) + visualizer
+-- Hitbox (other players' HumanoidRootPart, any distance) + visualizer
 ------------------------------------------------------------------------
 local hitboxOriginals = setmetatable({}, { __mode = "k" })
 
@@ -142,7 +145,7 @@ local function restoreHitbox(part)
 end
 
 local function currentMultiplier()
-	if S.CustomHitbox then return S.CustomHitbox end
+	if S.CustomHitboxOn and S.CustomHitbox then return S.CustomHitbox end
 	if S.Hitbox25 then return Config.HitboxFixedMultiplier end
 	return nil
 end
@@ -172,7 +175,7 @@ local function updateHitboxes()
 				if not hrp.Massless then hrp.Massless = true end
 				if S.HitboxViz then
 					if hrp.Transparency ~= 0.65 then hrp.Transparency = 0.65 end
-					hrp.Color = COLOR_ORANGE
+					hrp.Color = COLOR_RED
 					hrp.Material = Enum.Material.Neon
 				else
 					hrp.Transparency = o.Transparency
@@ -283,9 +286,15 @@ local function installSilentHooks()
 end
 
 ------------------------------------------------------------------------
--- Aimbot (camera snaps to nearest player's head)
+-- Aimbot (camera snaps to nearest player's head, once per logic update)
+-- The camera must be written during RenderStep or the camera script overwrites it,
+-- so the update only raises a flag and the render step consumes it.
 ------------------------------------------------------------------------
+local aimPending = false
+
 RunService:BindToRenderStep("GangUpAimbot", Enum.RenderPriority.Camera.Value + 1, function()
+	if not aimPending then return end
+	aimPending = false
 	if not (alive and S.Aimbot and nearest) then return end
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
@@ -322,6 +331,7 @@ local jumpScaler = makeScaler(
 	function(h) return h.UseJumpPower and h.JumpPower or h.JumpHeight end,
 	function(h, v) if h.UseJumpPower then h.JumpPower = v else h.JumpHeight = v end end)
 
+-- Noclip and infinite jump stay on physics/input events: noclip on a 0.25s timer would leave you stuck in walls.
 local noclipOriginals = setmetatable({}, { __mode = "k" })
 local function restoreNoclip()
 	for part in pairs(noclipOriginals) do
@@ -348,18 +358,44 @@ bind(UserInputService.JumpRequest, function()
 	if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
 end)
 
-bind(RunService.Heartbeat, function(dt)
-	updateNearest()
-	updateHitboxes()
-	local _, hum, hrp = charParts(lp)
-	speedScaler(hum, S.Speed, Config.SpeedMultiplier)
-	jumpScaler(hum, S.Jump, hum and (hum.UseJumpPower and Config.JumpMultiplier or Config.JumpMultiplier ^ 2) or 1)
-	if S.Spin and hum and hrp then
-		hum.AutoRotate = false
-		hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(Config.SpinDegreesPerSecond) * dt, 0)
-		hrp.AssemblyAngularVelocity = Vector3.zero
+------------------------------------------------------------------------
+-- Full bright
+------------------------------------------------------------------------
+local FB_PROPS = { "Brightness", "ClockTime", "FogStart", "FogEnd", "GlobalShadows", "Ambient", "OutdoorAmbient" }
+local FB_WANT = {
+	Brightness = 2, ClockTime = 14, FogStart = 5e5, FogEnd = 1e6, GlobalShadows = false,
+	Ambient = Color3.fromRGB(255, 255, 255), OutdoorAmbient = Color3.fromRGB(255, 255, 255),
+}
+local fbSaved = nil
+
+local function applyFullBright()
+	if not fbSaved then
+		fbSaved = { props = {}, atmo = {} }
+		for _, k in ipairs(FB_PROPS) do fbSaved.props[k] = Lighting[k] end
+		for _, a in ipairs(Lighting:GetChildren()) do
+			if a:IsA("Atmosphere") then fbSaved.atmo[a] = { Density = a.Density, Haze = a.Haze } end
+		end
 	end
-end)
+	for _, k in ipairs(FB_PROPS) do
+		if Lighting[k] ~= FB_WANT[k] then Lighting[k] = FB_WANT[k] end
+	end
+	for a in pairs(fbSaved.atmo) do
+		if a.Parent then
+			if a.Density ~= 0 then a.Density = 0 end
+			if a.Haze ~= 0 then a.Haze = 0 end
+		end
+	end
+end
+
+local function restoreFullBright()
+	if not fbSaved then return end
+	local saved = fbSaved
+	fbSaved = nil
+	for k, v in pairs(saved.props) do pcall(function() Lighting[k] = v end) end
+	for a, o in pairs(saved.atmo) do
+		if a.Parent then pcall(function() a.Density = o.Density; a.Haze = o.Haze end) end
+	end
+end
 
 ------------------------------------------------------------------------
 -- ESP (UI-based, no Drawing library needed)
@@ -374,12 +410,12 @@ local function getEsp(plr)
 	if o then return o end
 	o = {}
 	o.line = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0,
-		BackgroundColor3 = COLOR_ORANGE, Visible = false }, espGui)
+		BackgroundColor3 = COLOR_WHITE, Visible = false }, espGui)
 	o.box = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
 		BorderSizePixel = 0, Visible = false }, espGui)
-	new("UIStroke", { Thickness = 1.5, Color = COLOR_YELLOW }, o.box)
-	o.hl = new("Highlight", { DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = COLOR_ORANGE,
-		OutlineColor = COLOR_YELLOW, Enabled = false }, espGui)
+	new("UIStroke", { Thickness = 1.5, Color = COLOR_GREEN }, o.box)
+	o.hl = new("Highlight", { DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = COLOR_RED,
+		OutlineColor = COLOR_WHITE, Enabled = false }, espGui)
 	esp[plr] = o
 	return o
 end
@@ -451,17 +487,42 @@ bind(Players.PlayerRemoving, function(plr)
 end)
 
 ------------------------------------------------------------------------
+-- Logic update loop (every Config.UpdateInterval seconds)
+------------------------------------------------------------------------
+local acc = 0
+bind(RunService.Heartbeat, function(dt)
+	acc += dt
+	if acc < Config.UpdateInterval then return end
+	local step = acc
+	acc = 0
+
+	updateHitboxes()
+	updateNearest()
+	updateEsp()
+	if S.Aimbot and nearest then aimPending = true end
+	if S.FullBright then applyFullBright() end
+
+	local _, hum, hrp = charParts(lp)
+	speedScaler(hum, S.Speed, Config.SpeedMultiplier)
+	jumpScaler(hum, S.Jump, hum and (hum.UseJumpPower and Config.JumpMultiplier or Config.JumpMultiplier ^ 2) or 1)
+	if S.Spin and hum and hrp then
+		hum.AutoRotate = false
+		hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(Config.SpinDegreesPerSecond) * step, 0)
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+end)
+
+------------------------------------------------------------------------
 -- UI
 ------------------------------------------------------------------------
 local gui = new("ScreenGui", { Name = "GangUpMenu", ResetOnSpawn = false, IgnoreGuiInset = true,
 	DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parentForGui)
 
 local RIM = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, COLOR_RED),
-	ColorSequenceKeypoint.new(0.25, COLOR_ORANGE),
-	ColorSequenceKeypoint.new(0.5, COLOR_YELLOW),
-	ColorSequenceKeypoint.new(0.75, COLOR_ORANGE),
-	ColorSequenceKeypoint.new(1, COLOR_RED),
+	ColorSequenceKeypoint.new(0, COLOR_WHITE),
+	ColorSequenceKeypoint.new(0.33, COLOR_RED),
+	ColorSequenceKeypoint.new(0.66, COLOR_GREEN),
+	ColorSequenceKeypoint.new(1, COLOR_WHITE),
 })
 local gradients = {}
 
@@ -474,12 +535,6 @@ end
 local function corner(inst, r)
 	new("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
 end
-
-bind(RunService.RenderStepped, function()
-	local rot = (os.clock() * 120) % 360
-	for _, g in ipairs(gradients) do g.Rotation = rot end
-	updateEsp()
-end)
 
 local function makeDraggable(frame, handle, onClick)
 	local dragging, moved, dragStart, startPos, dragInput = false, false, nil, nil, nil
@@ -521,9 +576,25 @@ local menu = new("Frame", { Name = "Menu", BackgroundColor3 = Color3.new(0, 0, 0
 corner(menu, 10)
 rimStroke(menu, 2.5)
 
+-- Snow: only inside the menu frame, behind the controls (ZIndex 1; everything else is ZIndex 2 or higher).
+local snowLayer = new("Frame", { Name = "Snow", BackgroundTransparency = 1, BorderSizePixel = 0,
+	ClipsDescendants = true, Size = UDim2.fromScale(1, 1), ZIndex = 1 }, menu)
+corner(snowLayer, 10)
+
+local rng = Random.new()
+local flakes = {}
+for i = 1, Config.SnowCount do
+	local size = rng:NextInteger(2, 4)
+	local f = new("Frame", { BackgroundColor3 = COLOR_WHITE, BackgroundTransparency = rng:NextNumber(0.2, 0.6),
+		BorderSizePixel = 0, Size = UDim2.fromOffset(size, size), ZIndex = 1 }, snowLayer)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, f)
+	flakes[i] = { gui = f, x = rng:NextNumber(0, 1), y = rng:NextNumber(0, 1),
+		speed = rng:NextNumber(0.03, 0.07), phase = rng:NextNumber(0, 6.28) }
+end
+
 local titleBar = new("TextButton", { Text = "  Gang Up Menu", Font = Enum.Font.GothamBold, TextSize = 14,
-	TextColor3 = COLOR_ORANGE, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false,
-	BackgroundTransparency = 1, Size = UDim2.new(1, -40, 0, 30) }, menu)
+	TextColor3 = COLOR_WHITE, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false,
+	BackgroundTransparency = 1, Size = UDim2.new(1, -40, 0, 30), ZIndex = 2 }, menu)
 local TITLE = "  Gang Up Menu"
 local notifyToken = 0
 local function notify(text)
@@ -534,7 +605,7 @@ local function notify(text)
 	task.delay(3.5, function()
 		if my == notifyToken and titleBar.Parent then
 			titleBar.Text = TITLE
-			titleBar.TextColor3 = COLOR_ORANGE
+			titleBar.TextColor3 = COLOR_WHITE
 		end
 	end)
 end
@@ -542,11 +613,12 @@ makeDraggable(menu, titleBar, nil)
 
 local minBtn = new("TextButton", { Text = "—", Font = Enum.Font.GothamBold, TextSize = 16,
 	TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(30, 30, 30), AutoButtonColor = true,
-	Position = UDim2.new(1, -34, 0, 2), Size = UDim2.fromOffset(28, 26) }, menu)
+	Position = UDim2.new(1, -34, 0, 2), Size = UDim2.fromOffset(28, 26), ZIndex = 2 }, menu)
 corner(minBtn, 6)
 
+-- Minimized bubble: RGB rim, no snow.
 local bubble = new("TextButton", { Name = "Bubble", Text = "≡", Font = Enum.Font.GothamBold, TextSize = 24,
-	TextColor3 = COLOR_ORANGE, BackgroundColor3 = Color3.new(0, 0, 0), AutoButtonColor = false,
+	TextColor3 = COLOR_WHITE, BackgroundColor3 = Color3.new(0, 0, 0), AutoButtonColor = false,
 	Size = UDim2.fromOffset(48, 48), Position = menu.Position, Visible = false }, gui)
 new("UICorner", { CornerRadius = UDim.new(1, 0) }, bubble)
 rimStroke(bubble, 2.5)
@@ -564,31 +636,48 @@ makeDraggable(bubble, bubble, openMenu)
 bind(minBtn.Activated, minimizeMenu)
 
 local tabsFrame = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(6, 34),
-	Size = UDim2.new(0, 100, 1, -40) }, menu)
+	Size = UDim2.new(0, 100, 1, -40), ZIndex = 2 }, menu)
 new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabsFrame)
 
-local content = new("Frame", { BackgroundColor3 = Color3.fromRGB(10, 10, 10), BorderSizePixel = 0,
-	Position = UDim2.fromOffset(112, 34), Size = UDim2.new(1, -118, 1, -40) }, menu)
+local content = new("Frame", { BackgroundColor3 = Color3.fromRGB(10, 10, 10), BackgroundTransparency = 0.4,
+	BorderSizePixel = 0, Position = UDim2.fromOffset(112, 34), Size = UDim2.new(1, -118, 1, -40), ZIndex = 2 }, menu)
 corner(content, 8)
+
+-- Rim colors and snow are visuals and animate every frame; game logic runs on Config.UpdateInterval.
+bind(RunService.RenderStepped, function(dt)
+	local rot = (os.clock() * 120) % 360
+	for _, g in ipairs(gradients) do g.Rotation = rot end
+	if menu.Visible then
+		local t = os.clock()
+		for _, f in ipairs(flakes) do
+			f.y += f.speed * dt
+			if f.y > 1.02 then
+				f.y = -0.02
+				f.x = rng:NextNumber(0, 1)
+			end
+			f.gui.Position = UDim2.fromScale(f.x + math.sin(t * 0.6 + f.phase) * 0.012, f.y)
+		end
+	end
+end)
 
 local tabs = {}
 local function selectTab(name)
 	for n, t in pairs(tabs) do
 		local sel = (n == name)
 		t.page.Visible = sel
-		t.btn.TextColor3 = sel and COLOR_ORANGE or Color3.new(1, 1, 1)
-		t.btn.BackgroundColor3 = sel and Color3.fromRGB(35, 25, 10) or Color3.fromRGB(20, 20, 20)
+		t.btn.TextColor3 = sel and COLOR_GREEN or Color3.new(1, 1, 1)
+		t.btn.BackgroundColor3 = sel and Color3.fromRGB(12, 38, 20) or Color3.fromRGB(20, 20, 20)
 	end
 end
 
 local function addTab(name)
 	local btn = new("TextButton", { Text = name, Font = Enum.Font.GothamBold, TextSize = 13,
 		BackgroundColor3 = Color3.fromRGB(20, 20, 20), TextColor3 = Color3.new(1, 1, 1),
-		Size = UDim2.new(1, 0, 0, 34), LayoutOrder = #tabsFrame:GetChildren() }, tabsFrame)
+		Size = UDim2.new(1, 0, 0, 34), LayoutOrder = #tabsFrame:GetChildren(), ZIndex = 2 }, tabsFrame)
 	corner(btn, 6)
 	local page = new("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0,
 		Size = UDim2.fromScale(1, 1), ScrollBarThickness = 3, CanvasSize = UDim2.new(),
-		AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false }, content)
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false, ZIndex = 2 }, content)
 	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
 	new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6),
 		PaddingBottom = UDim.new(0, 6) }, page)
@@ -598,26 +687,27 @@ local function addTab(name)
 end
 
 local function addRow(page, height)
-	return new("Frame", { BackgroundColor3 = Color3.fromRGB(18, 18, 18), BorderSizePixel = 0,
-		Size = UDim2.new(1, -6, 0, height), LayoutOrder = #page:GetChildren() }, page)
+	return new("Frame", { BackgroundColor3 = Color3.fromRGB(18, 18, 18), BackgroundTransparency = 0.3,
+		BorderSizePixel = 0, Size = UDim2.new(1, -6, 0, height), LayoutOrder = #page:GetChildren(), ZIndex = 2 }, page)
 end
 
 local function addLabel(row, text, size)
 	return new("TextLabel", { Text = text, Font = Enum.Font.Gotham, TextSize = size or 13, TextWrapped = true,
 		TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -72, 1, 0) }, row)
+		Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -72, 1, 0), ZIndex = 2 }, row)
 end
 
+-- Returns a function that redraws the toggle from S[key] (used when code flips a state itself).
 local function addToggle(page, text, key, onChange)
 	local row = addRow(page, 34)
 	corner(row, 6)
 	addLabel(row, text)
 	local btn = new("TextButton", { Font = Enum.Font.GothamBold, TextSize = 12, AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(54, 24) }, row)
+		Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(54, 24), ZIndex = 2 }, row)
 	corner(btn, 6)
 	local function render()
 		btn.Text = S[key] and "ON" or "OFF"
-		btn.BackgroundColor3 = S[key] and COLOR_ORANGE or Color3.fromRGB(45, 45, 45)
+		btn.BackgroundColor3 = S[key] and COLOR_GREEN or Color3.fromRGB(45, 45, 45)
 		btn.TextColor3 = S[key] and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
 	end
 	render()
@@ -636,6 +726,7 @@ local function addToggle(page, text, key, onChange)
 		end
 		render()
 	end)
+	return render
 end
 
 local function addTextbox(page, text, placeholder, onSubmit)
@@ -643,19 +734,19 @@ local function addTextbox(page, text, placeholder, onSubmit)
 	corner(row, 6)
 	new("TextLabel", { Text = text, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = Color3.new(1, 1, 1),
 		TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextWrapped = true,
-		Position = UDim2.fromOffset(8, 2), Size = UDim2.new(1, -16, 0, 26) }, row)
+		Position = UDim2.fromOffset(8, 2), Size = UDim2.new(1, -16, 0, 26), ZIndex = 2 }, row)
 	local box = new("TextBox", { Text = "", PlaceholderText = placeholder, Font = Enum.Font.Gotham, TextSize = 13,
 		TextColor3 = Color3.new(1, 1, 1), PlaceholderColor3 = Color3.fromRGB(120, 120, 120),
 		BackgroundColor3 = Color3.fromRGB(35, 35, 35), ClearTextOnFocus = false,
-		Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 0, 24) }, row)
+		Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 0, 24), ZIndex = 2 }, row)
 	corner(box, 6)
 	bind(box.FocusLost, function() onSubmit(box) end)
 end
 
 local function addButton(page, text, fn)
 	local btn = new("TextButton", { Text = text, Font = Enum.Font.GothamBold, TextSize = 13,
-		BackgroundColor3 = Color3.fromRGB(35, 25, 10), TextColor3 = COLOR_ORANGE,
-		Size = UDim2.new(1, -6, 0, 34), LayoutOrder = #page:GetChildren() }, page)
+		BackgroundColor3 = Color3.fromRGB(12, 38, 20), TextColor3 = COLOR_GREEN,
+		Size = UDim2.new(1, -6, 0, 34), LayoutOrder = #page:GetChildren(), ZIndex = 2 }, page)
 	corner(btn, 6)
 	bind(btn.Activated, function()
 		local ok, err = pcall(fn)
@@ -667,11 +758,17 @@ end
 local combat = addTab("Combat")
 addToggle(combat, "2.5x Hitbox", "Hitbox25")
 addToggle(combat, "Hitbox Visualizer", "HitboxViz")
-addTextbox(combat, "Custom hitbox increaser (multiplier, overrides 2.5x; empty = off)", "e.g. 4", function(box)
+local renderCustomToggle = addToggle(combat, "Custom hitbox increaser", "CustomHitboxOn", function(v)
+	if v and not S.CustomHitbox then return false, "Enter a multiplier below first" end
+	return true
+end)
+addTextbox(combat, "Custom hitbox multiplier (overrides 2.5x while the toggle above is ON)", "e.g. 4", function(box)
 	local n = tonumber(box.Text)
 	if box.Text == "" or not n or n ~= n then
 		S.CustomHitbox = nil
+		S.CustomHitboxOn = false
 		box.Text = ""
+		renderCustomToggle()
 	else
 		n = math.clamp(n, 1, Config.CustomHitboxMax)
 		S.CustomHitbox = n
@@ -679,7 +776,7 @@ addTextbox(combat, "Custom hitbox increaser (multiplier, overrides 2.5x; empty =
 	end
 end)
 addToggle(combat, "Aimbot (nearest player)", "Aimbot")
-addToggle(combat, "Silent Gun Aim", "SilentAim", function(v)
+addToggle(combat, "Gun silent aim", "SilentAim", function(v)
 	if v then
 		local ok, why = installSilentHooks()
 		if not ok then return false, why end
@@ -701,7 +798,7 @@ addToggle(mods, "Noclip", "Noclip", function(v)
 	return true
 end)
 addToggle(mods, "2.5x Speed", "Speed")
-addToggle(mods, "2.5x Jump Power", "Jump")
+addToggle(mods, "2x Jump Power", "Jump")
 addToggle(mods, "Infinite Jump", "InfJump")
 addToggle(mods, "Spin", "Spin", function(v)
 	if not v then
@@ -716,6 +813,10 @@ local camTab = addTab("Camera")
 local origOcclusion = lp.DevCameraOcclusionMode
 addToggle(camTab, "Camera Noclip", "CamNoclip", function(v)
 	lp.DevCameraOcclusionMode = v and Enum.DevCameraOcclusionMode.Invisicam or origOcclusion
+	return true
+end)
+addToggle(camTab, "Full bright", "FullBright", function(v)
+	if v then applyFullBright() else restoreFullBright() end
 	return true
 end)
 addButton(camTab, "Infinite Zoom (max zoom = math.huge)", function()
@@ -737,6 +838,7 @@ local function unload()
 	pcall(function() RunService:UnbindFromRenderStep("GangUpAimbot") end)
 	for part in pairs(hitboxOriginals) do restoreHitbox(part) end
 	restoreNoclip()
+	restoreFullBright()
 	local _, hum = charParts(lp)
 	if hum then hum.AutoRotate = true end
 	speedScaler(hum, false, 1)
