@@ -131,6 +131,7 @@ end
 local hitboxOriginals = setmetatable({}, { __mode = "k" })
 
 local function restoreHitbox(part)
+local function restoreHitbox(part)
 	local o = hitboxOriginals[part]
 	if not o then return end
 	hitboxOriginals[part] = nil
@@ -138,14 +139,13 @@ local function restoreHitbox(part)
 		part.Size = o.Size
 		part.Transparency = o.Transparency
 		part.CanCollide = o.CanCollide
-		part.Massless = o.Massless
 		part.Color = o.Color
 		part.Material = o.Material
 	end)
 end
 
 local function currentMultiplier()
-	if S.CustomHitboxOn and S.CustomHitbox then return S.CustomHitbox end
+	if S.CustomHitbox then return S.CustomHitbox end
 	if S.Hitbox25 then return Config.HitboxFixedMultiplier end
 	return nil
 end
@@ -159,6 +159,9 @@ local function updateHitboxes()
 		end
 		return
 	end
+	for part in pairs(hitboxOriginals) do
+		if not part.Parent then hitboxOriginals[part] = nil end
+	end
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= lp then
 			local _, _, hrp = charParts(plr)
@@ -166,16 +169,15 @@ local function updateHitboxes()
 				local o = hitboxOriginals[hrp]
 				if not o then
 					o = { Size = hrp.Size, Transparency = hrp.Transparency, CanCollide = hrp.CanCollide,
-						Massless = hrp.Massless, Color = hrp.Color, Material = hrp.Material }
+						Color = hrp.Color, Material = hrp.Material }
 					hitboxOriginals[hrp] = o
 				end
 				local size = o.Size * (mult or 1)
 				if hrp.Size ~= size then hrp.Size = size end
 				if hrp.CanCollide then hrp.CanCollide = false end
-				if not hrp.Massless then hrp.Massless = true end
 				if S.HitboxViz then
 					if hrp.Transparency ~= 0.65 then hrp.Transparency = 0.65 end
-					hrp.Color = COLOR_RED
+					hrp.Color = COLOR_ORANGE
 					hrp.Material = Enum.Material.Neon
 				else
 					hrp.Transparency = o.Transparency
@@ -186,6 +188,14 @@ local function updateHitboxes()
 		end
 	end
 end
+
+-- Runs right before each physics step, so the enlarged box is never collidable during physics
+bind(RunService.Stepped, function()
+	if next(hitboxOriginals) == nil then return end
+	for part in pairs(hitboxOriginals) do
+		if part.Parent and part.CanCollide then part.CanCollide = false end
+	end
+end)
 
 ------------------------------------------------------------------------
 -- Silent aim (hooks are permanent once installed, gated by flags)
